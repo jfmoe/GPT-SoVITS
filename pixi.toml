@@ -1,0 +1,65 @@
+[workspace]
+name = "gpt-sovits"
+version = "0.1.0"
+description = "GPT-SoVITS v2ProPlus inference environment (Apple Silicon)"
+channels = ["conda-forge"]
+platforms = ["osx-arm64"]
+
+[dependencies]
+python = "3.11.*"
+ffmpeg = "*"
+cmake = "*"
+pkg-config = "*"
+
+[pypi-dependencies]
+# torch pinned per official Apple Silicon tested combo (py3.11 + torch 2.7.0)
+torch = "==2.7.0"
+torchaudio = "==2.7.0"
+# below mirrors requirements.txt
+numpy = "<2.0"
+scipy = "*"
+tensorboard = "*"
+librosa = "==0.10.2"
+numba = "*"
+pytorch-lightning = ">=2.4"
+gradio = "<5"
+ffmpeg-python = "*"
+onnxruntime = "*"
+tqdm = "*"
+funasr = "==1.0.27"
+cn2an = "*"
+pypinyin = "*"
+pyopenjtalk = ">=0.4.1"
+g2p-en = "*"
+modelscope = "*"
+sentencepiece = "*"
+transformers = ">=4.43,<=4.50"
+peft = "<0.18.0"
+chardet = "*"
+pyyaml = "*"
+psutil = "*"
+jieba-fast = "*"
+jieba = "*"
+split-lang = "*"
+fast-langdetect = ">=0.3.1"
+wordsegment = "*"
+rotary-embedding-torch = "*"
+tojyutping = "*"
+g2pk2 = "*"
+ko-pron = "*"
+opencc = "*"
+python-mecab-ko = "*"
+# requirements.txt allows any fastapi>=0.115.2, but gradio 4.44 breaks with
+# starlette>=0.42 (TemplateResponse signature change -> unhashable dict)
+fastapi = { version = ">=0.115.2,<0.116", extras = ["standard"] }
+# user shell sets a SOCKS proxy; httpx needs the socks extra to honor it
+httpx = { version = "*", extras = ["socks"] }
+x-transformers = "*"
+torchmetrics = "<=1.5"
+pydantic = "<=2.10.6"
+ctranslate2 = ">=4.0,<5"
+av = ">=11"
+faster-whisper = ">=1.2.1, <2"
+
+[tasks]
+webui = { cmd = "python GPT_SoVITS/inference_webui.py", env = { PYTHONPATH = ".", PYTORCH_ENABLE_MPS_FALLBACK = "1", version = "v2ProPlus", no_proxy = "localhost,127.0.0.1", NO_PROXY = "localhost,127.0.0.1" } }
