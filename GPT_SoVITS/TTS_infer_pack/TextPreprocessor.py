@@ -16,6 +16,7 @@ from text.cleaner import clean_text
 from text import cleaned_text_to_sequence
 from transformers import AutoModelForMaskedLM, AutoTokenizer
 from TTS_infer_pack.text_segmentation_method import split_big_text, splits, get_method as get_seg_method
+from TTS_infer_pack.marked_lang import parse_marked_language_text  # voxlab 本地补丁:片段标记解析
 
 from tools.i18n.i18n import I18nAuto, scan_language_list
 
@@ -59,11 +60,21 @@ class TextPreprocessor:
     def preprocess(self, text: str, lang: str, text_split_method: str, version: str = "v2") -> List[Dict]:
         print(f"############ {i18n('切分文本')} ############")
         text = self.replace_consecutive_punctuation(text)
-        texts = self.pre_seg_text(text, lang, text_split_method)
+        # voxlab 本地补丁(方案 B):marked_auto 先按片段标记拆成多段,再对每段用其真实
+        # 语言(zh/ja/en)各自走现有的切句+音素化;标记在解析时剥除,绝不进音素化、绝不出声。
+        # 非 marked_auto 路径 = 单段、循环只跑一次 → 行为逐字节等价于原现状。
+        if lang == "marked_auto":
+            segments = parse_marked_language_text(text)
+        else:
+            segments = [(lang, text)]
+        chunks: List[Tuple[str, str]] = []
+        for seg_lang, seg_text in segments:
+            for chunk in self.pre_seg_text(seg_text, seg_lang, text_split_method):
+                chunks.append((seg_lang, chunk))
         result = []
         print(f"############ {i18n('提取文本Bert特征')} ############")
-        for text in tqdm(texts):
-            phones, bert_features, norm_text = self.segment_and_extract_feature_for_text(text, lang, version)
+        for seg_lang, chunk in tqdm(chunks):
+            phones, bert_features, norm_text = self.segment_and_extract_feature_for_text(chunk, seg_lang, version)
             if phones is None or norm_text == "":
                 continue
             res = {

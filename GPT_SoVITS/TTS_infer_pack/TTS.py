@@ -356,7 +356,9 @@ class TTS_Config:
         )
     configs: dict = None
     v1_languages: list = ["auto", "en", "zh", "ja", "all_zh", "all_ja"]
-    v2_languages: list = ["auto", "auto_yue", "en", "zh", "ja", "yue", "ko", "all_zh", "all_ja", "all_yue", "all_ko"]
+    # "marked_auto":voxlab 本地扩展 token —— 文本含片段标记 [[zh]]/[[ja]]/[[en]],由
+    # TextPreprocessor 按标注逐段音素化(方案 B)。上游不认识;断言不做 lower/别名,须显式入列。
+    v2_languages: list = ["auto", "auto_yue", "en", "zh", "ja", "yue", "ko", "all_zh", "all_ja", "all_yue", "all_ko", "marked_auto"]
     languages: list = v2_languages
     mute_tokens: dict = {
         "v1" : 486,
@@ -1237,6 +1239,11 @@ class TTS:
         if (return_fragment or streaming_mode) and split_bucket:
             print(i18n("分段返回模式/流式推理模式不支持分桶处理，已自动关闭分桶处理"))
             split_bucket = False
+
+        # voxlab 本地补丁:marked_auto 的片段标记解析只发生在 preprocess() 顶层;流式/fragment
+        # 路径不经 preprocess(直接逐块 pre_seg_text),标记会泄漏/读错 —— 明确报错而非走坏路径。
+        if text_lang == "marked_auto" and (return_fragment or streaming_mode):
+            raise ValueError("marked_auto 不支持流式/分段返回(该路径不经 preprocess);请用非流式整段合成")
 
 
         if split_bucket and speed_factor == 1.0 and not (self.configs.use_vocoder and parallel_infer):
