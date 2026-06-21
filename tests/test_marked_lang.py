@@ -58,27 +58,43 @@ class ParseMarkedLanguageTextTest(unittest.TestCase):
         self.assertEqual(segs, [("zh", "今天好。"), ("ja", "次に。")])
 
     # --- strict failures (raise, never silent fallback) ---
+    # 断言钉住具体分支(assertRaisesRegex),而非任意 ValueError ——
+    # 否则一个测试可能因走错分支而"因错误的原因通过"(本健壮性切片正为此而生)。
 
     def test_no_tag_raises(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "不含任何"):
             parse_marked_language_text("今天好。次に。")
 
     def test_unknown_language_tag_raises(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, r"未知语言.*fr"):
             parse_marked_language_text("[[zh]]今天好。[[fr]]Bonjour.")
 
     def test_unmarked_prefix_raises(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "未标注"):
             parse_marked_language_text("开头未标注。[[zh]]今天好。")
 
     def test_all_blank_segments_raises(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "无有效片段"):
             parse_marked_language_text("[[zh]]   [[ja]]   ")
 
-    def test_leaked_inline_first_line_tag_raises_as_unmarked_prefix(self):
-        # 防泄漏:漏剥的首行标记 [[ja|pos-hi]] 含 '|',正则不认 → 落"未标注前缀"报错,
-        # 而非被当片段读出来
-        with self.assertRaises(ValueError):
+    def test_error_message_carries_locatable_snippet(self):
+        # AC「抛错并带可定位信息」:无标记报错回显触发文本,便于从引擎日志定位是哪条请求
+        with self.assertRaisesRegex(ValueError, "今天好"):
+            parse_marked_language_text("今天好。次に。")
+
+    # --- 防标签泄漏 ---
+
+    def test_leaked_first_line_tag_with_body_raises_unmarked_prefix(self):
+        # 真实泄漏场景:shim 漏剥首行标记 [[ja|pos-hi]],正文带片段标记 → marked_auto。
+        # 首行标记含 '|',正则不认,于是落在首个片段标记 [[zh]] 之前 → "未标注前缀"报错,
+        # 失败可见,绝不被当片段读出来。
+        with self.assertRaisesRegex(ValueError, "未标注"):
+            parse_marked_language_text("[[ja|pos-hi]]\n[[zh]]今天好。[[ja]]次に。")
+
+    def test_leaked_first_line_tag_without_body_still_raises(self):
+        # 纵深防御:即便首行标记后没有任何合法片段标记(网关本不会判为 marked_auto),
+        # 含 '|' 的标记仍不被当片段 → 落"无标记"报错,标记照样不出声
+        with self.assertRaisesRegex(ValueError, "不含任何"):
             parse_marked_language_text("[[ja|pos-hi]]次に。")
 
 

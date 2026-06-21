@@ -18,6 +18,12 @@ _TAG = re.compile(r"\[\[([a-z]{2,8})\]\]")
 _ALLOWED = {"zh", "ja", "en"}  # 后续可加 ko / yue(同步改正则白名单 + v2_languages)
 
 
+def _snippet(text: str, n: int = 60) -> str:
+    """报错带可定位信息:回显触发文本,过长则截断,避免日志被整条回复刷屏。"""
+    text = text.strip()
+    return text if len(text) <= n else text[:n] + "…"
+
+
 def parse_marked_language_text(text: str) -> List[Tuple[str, str]]:
     """`'[[zh]]今天好。[[ja]]次に。'` → `[('zh','今天好。'), ('ja','次に。')]`;剥标记 + 校验。
 
@@ -28,9 +34,9 @@ def parse_marked_language_text(text: str) -> List[Tuple[str, str]]:
     """
     matches = list(_TAG.finditer(text))
     if not matches:
-        raise ValueError("marked_auto 文本不含任何 [[zh]]/[[ja]]/[[en]] 标记")
+        raise ValueError(f"marked_auto 文本不含任何 [[zh]]/[[ja]]/[[en]] 标记: {_snippet(text)!r}")
     if text[: matches[0].start()].strip():
-        raise ValueError(f"首个标记前有未标注文本: {text[: matches[0].start()]!r}")
+        raise ValueError(f"首个标记前有未标注文本: {_snippet(text[: matches[0].start()])!r}")
     segments = []
     for i, m in enumerate(matches):
         lang = m.group(1)
@@ -41,5 +47,5 @@ def parse_marked_language_text(text: str) -> List[Tuple[str, str]]:
         if seg:  # 忽略纯空白片段
             segments.append((lang, seg))
     if not segments:
-        raise ValueError("marked_auto 解析后无有效片段")
+        raise ValueError(f"marked_auto 解析后无有效片段(全部为空白?): {_snippet(text)!r}")
     return segments
