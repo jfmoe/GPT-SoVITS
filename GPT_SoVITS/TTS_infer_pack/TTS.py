@@ -505,6 +505,36 @@ class TTS_Config:
         return isinstance(other, TTS_Config) and self.configs_path == other.configs_path
 
 
+def _env_v5_mps_enabled(env=None) -> bool:
+    source = os.environ if env is None else env
+    raw = source.get("GSV_V5_MPS", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def resolve_acoustic_runtime(
+    model_version: str,
+    main_device: Union[str, torch.device],
+    main_is_half: bool,
+    *,
+    mps_available: bool = None,
+    env=None,
+) -> Tuple[torch.device, torch.dtype]:
+    """Resolve (device, dtype) for vits_model and vocoder.
+
+    Keeps non-V5 models and CUDA pipelines on the main device/precision. For V5
+    models when the main pipeline runs on CPU (Apple Silicon ADR 0005), offloads
+    DiT + 48 kHz vocoder to MPS FP16 unless disabled via GSV_V5_MPS=0.
+    """
+    dev = torch.device(main_device)
+    if model_version in V5_VERSIONS and dev.type == "cpu" and _env_v5_mps_enabled(env):
+        if mps_available is None:
+            mps_available = bool(hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
+        if mps_available:
+            return torch.device("mps"), torch.float16
+    dtype = torch.float16 if (main_is_half and dev.type != "cpu") else torch.float32
+    return dev, dtype
+
+
 class TTS:
     def __init__(self, configs: Union[dict, str, TTS_Config]):
         if isinstance(configs, TTS_Config):
@@ -531,11 +561,10 @@ class TTS:
             "overlapped_len": None,
         }
 
-        self._init_models()
-
-        self.text_preprocessor: TextPreprocessor = TextPreprocessor(
-            self.bert_model, self.bert_tokenizer, self.configs.device
-        )
+        self.stop_flag: bool = False
+        self.precision: torch.dtype = torch.float16 if self.configs.is_half else torch.float32
+        self.acoustic_device: torch.device = torch.device(self.configs.device)
+        self.acoustic_precision: torch.dtype = self.precision
 
         self.prompt_cache: dict = {
             "ref_audio_path": None,
@@ -547,10 +576,24 @@ class TTS:
             "bert_features": None,
             "norm_text": None,
             "aux_ref_audio_paths": [],
+            "v5_ref_features": None,
         }
 
-        self.stop_flag: bool = False
-        self.precision: torch.dtype = torch.float16 if self.configs.is_half else torch.float32
+        self._init_models()
+
+        self.text_preprocessor: TextPreprocessor = TextPreprocessor(
+            self.bert_model, self.bert_tokenizer, self.configs.device
+        )
+
+    def _invalidate_v5_ref_cache(self):
+        if hasattr(self, "prompt_cache") and isinstance(self.prompt_cache, dict):
+            self.prompt_cache["v5_ref_features"] = None
+
+    def _sync_acoustic_runtime(self, model_version: str) -> Tuple[torch.device, torch.dtype]:
+        self.acoustic_device, self.acoustic_precision = resolve_acoustic_runtime(
+            model_version, self.configs.device, self.configs.is_half
+        )
+        return self.acoustic_device, self.acoustic_precision
 
     def _init_models(
         self,
@@ -620,10 +663,21 @@ class TTS:
         # print(f"self.configs.sampling_rate:{self.configs.sampling_rate}")
 
         self.configs.update_version(model_version)
+        self._sync_acoustic_runtime(model_version)
+        self._invalidate_v5_ref_cache()
+        if hasattr(self, "prompt_cache") and isinstance(self.prompt_cache, dict):
+            # Force prompt_semantic/refer_spec refresh on the next run() after a SoVITS weight switch.
+            self.prompt_cache["ref_audio_path"] = None
 
         # print(f"model_version:{model_version}")
         # print(f'hps["model"]["version"]:{hps["model"]["version"]}')
         if model_version not in v3v4set:
+            if self.vocoder is not None:
+                self.vocoder.cpu()
+                del self.vocoder
+                self.vocoder = None
+                self._vocoder_version = None
+                self.empty_cache()
             vits_model = SynthesizerTrn(
                 self.configs.filter_length // 2 + 1,
                 self.configs.segment_size // self.configs.hop_length,
@@ -668,12 +722,19 @@ class TTS:
 
             vits_model.cfm = vits_model.cfm.merge_and_unload()
 
-        vits_model = vits_model.to(self.configs.device)
-        vits_model = vits_model.eval()
+        if self.vits_model is not None:
+            self.vits_model.cpu()
+            del self.vits_model
+            self.vits_model = None
+            self.empty_cache()
 
+        vits_model = vits_model.eval().to(device=self.acoustic_device, dtype=self.acoustic_precision)
         self.vits_model = vits_model
-        if self.configs.is_half and str(self.configs.device) != "cpu":
-            self.vits_model = self.vits_model.half()
+        if self.acoustic_device != torch.device(self.configs.device) or self.acoustic_precision != self.precision:
+            print(
+                f"V5 acoustic offload active: vits/vocoder -> {self.acoustic_device} ({self.acoustic_precision}), "
+                f"main -> {self.configs.device} ({self.precision})"
+            )
 
         self.configs.save_configs()
 
@@ -705,67 +766,64 @@ class TTS:
 
     def init_vocoder(self, version: str):
         if version == "v3":
-            if self.vocoder is not None and self.vocoder.__class__.__name__ == "BigVGAN":
-                return
-            if self.vocoder is not None:
-                self.vocoder.cpu()
-                del self.vocoder
-                self.empty_cache()
+            if not (self.vocoder is not None and self.vocoder.__class__.__name__ == "BigVGAN"):
+                if self.vocoder is not None:
+                    self.vocoder.cpu()
+                    del self.vocoder
+                    self.empty_cache()
 
-            self.vocoder = BigVGAN.from_pretrained(
-                "%s/GPT_SoVITS/pretrained_models/models--nvidia--bigvgan_v2_24khz_100band_256x" % (now_dir,),
-                use_cuda_kernel=False,
-            )
-            # remove weight norm in the model and set to eval mode
-            self.vocoder.remove_weight_norm()
+                self.vocoder = BigVGAN.from_pretrained(
+                    "%s/GPT_SoVITS/pretrained_models/models--nvidia--bigvgan_v2_24khz_100band_256x" % (now_dir,),
+                    use_cuda_kernel=False,
+                )
+                # remove weight norm in the model and set to eval mode
+                self.vocoder.remove_weight_norm()
 
-            self.vocoder_configs["sr"] = 24000
-            self.vocoder_configs["T_ref"] = 468
-            self.vocoder_configs["T_chunk"] = 934
-            self.vocoder_configs["upsample_rate"] = 256
-            self.vocoder_configs["overlapped_len"] = 12
+                self.vocoder_configs["sr"] = 24000
+                self.vocoder_configs["T_ref"] = 468
+                self.vocoder_configs["T_chunk"] = 934
+                self.vocoder_configs["upsample_rate"] = 256
+                self.vocoder_configs["overlapped_len"] = 12
 
         elif version in ({"v4"} | V5_VERSIONS):
-            if (self.vocoder is not None and self.vocoder.__class__.__name__ == "Generator"
-                    and getattr(self, "_vocoder_version", None) == version):
-                return
-            if self.vocoder is not None:
-                self.vocoder.cpu()
-                del self.vocoder
-                self.empty_cache()
+            if not (
+                self.vocoder is not None
+                and self.vocoder.__class__.__name__ == "Generator"
+                and getattr(self, "_vocoder_version", None) == version
+            ):
+                if self.vocoder is not None:
+                    self.vocoder.cpu()
+                    del self.vocoder
+                    self.empty_cache()
 
-            self.vocoder = Generator(
-                initial_channel=100,
-                resblock="1",
-                resblock_kernel_sizes=[3, 7, 11],
-                resblock_dilation_sizes=[[1, 3, 5], [1, 3, 5], [1, 3, 5]],
-                upsample_rates=[10, 6, 2, 2, 2],
-                upsample_initial_channel=512,
-                upsample_kernel_sizes=[20, 12, 4, 4, 4],
-                gin_channels=0,
-                is_bias=True,
-            )
-            self.vocoder.remove_weight_norm()
-            state_dict_g = torch.load(
-                "%s/GPT_SoVITS/pretrained_models/gsv-%s-pretrained/vocoder.pth" %
-                (now_dir, "v5" if version in V5_VERSIONS else version),
-                map_location="cpu",
-                weights_only=False,
-            )
-            print("loading vocoder", self.vocoder.load_state_dict(state_dict_g))
+                self.vocoder = Generator(
+                    initial_channel=100,
+                    resblock="1",
+                    resblock_kernel_sizes=[3, 7, 11],
+                    resblock_dilation_sizes=[[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+                    upsample_rates=[10, 6, 2, 2, 2],
+                    upsample_initial_channel=512,
+                    upsample_kernel_sizes=[20, 12, 4, 4, 4],
+                    gin_channels=0,
+                    is_bias=True,
+                )
+                self.vocoder.remove_weight_norm()
+                state_dict_g = torch.load(
+                    "%s/GPT_SoVITS/pretrained_models/gsv-%s-pretrained/vocoder.pth"
+                    % (now_dir, "v5" if version in V5_VERSIONS else version),
+                    map_location="cpu",
+                    weights_only=False,
+                )
+                print("loading vocoder", self.vocoder.load_state_dict(state_dict_g))
 
-            self.vocoder_configs["sr"] = 48000
-            self.vocoder_configs["T_ref"] = 500
-            self.vocoder_configs["T_chunk"] = 1000
-            self.vocoder_configs["upsample_rate"] = 480
-            self.vocoder_configs["overlapped_len"] = 12
+                self.vocoder_configs["sr"] = 48000
+                self.vocoder_configs["T_ref"] = 500
+                self.vocoder_configs["T_chunk"] = 1000
+                self.vocoder_configs["upsample_rate"] = 480
+                self.vocoder_configs["overlapped_len"] = 12
 
-        self.vocoder = self.vocoder.eval()
+        self.vocoder = self.vocoder.eval().to(device=self.acoustic_device, dtype=self.acoustic_precision)
         self._vocoder_version = version
-        if self.configs.is_half == True:
-            self.vocoder = self.vocoder.half().to(self.configs.device)
-        else:
-            self.vocoder = self.vocoder.to(self.configs.device)
 
     def init_sr_model(self):
         if self.sr_model is not None:
@@ -798,30 +856,28 @@ class TTS:
             self.t2s_accel = None
         self.configs.is_half = enable
         self.precision = torch.float16 if enable else torch.float32
+        self._sync_acoustic_runtime(self.configs.version)
+        self._invalidate_v5_ref_cache()
         if save:
             self.configs.save_configs()
         if enable:
             if self.t2s_model is not None:
                 self.t2s_model = self.t2s_model.half()
-            if self.vits_model is not None:
-                self.vits_model = self.vits_model.half()
             if self.bert_model is not None:
                 self.bert_model = self.bert_model.half()
             if self.cnhuhbert_model is not None:
                 self.cnhuhbert_model = self.cnhuhbert_model.half()
-            if self.vocoder is not None:
-                self.vocoder = self.vocoder.half()
         else:
             if self.t2s_model is not None:
                 self.t2s_model = self.t2s_model.float()
-            if self.vits_model is not None:
-                self.vits_model = self.vits_model.float()
             if self.bert_model is not None:
                 self.bert_model = self.bert_model.float()
             if self.cnhuhbert_model is not None:
                 self.cnhuhbert_model = self.cnhuhbert_model.float()
-            if self.vocoder is not None:
-                self.vocoder = self.vocoder.float()
+        if self.vits_model is not None:
+            self.vits_model = self.vits_model.to(device=self.acoustic_device, dtype=self.acoustic_precision)
+        if self.vocoder is not None:
+            self.vocoder = self.vocoder.to(device=self.acoustic_device, dtype=self.acoustic_precision)
 
     def set_device(self, device: torch.device, save: bool = True):
         """
@@ -833,18 +889,20 @@ class TTS:
             self.t2s_accel.close()
             self.t2s_accel = None
         self.configs.device = device
+        self._sync_acoustic_runtime(self.configs.version)
+        self._invalidate_v5_ref_cache()
         if save:
             self.configs.save_configs()
         if self.t2s_model is not None:
             self.t2s_model = self.t2s_model.to(device)
         if self.vits_model is not None:
-            self.vits_model = self.vits_model.to(device)
+            self.vits_model = self.vits_model.to(device=self.acoustic_device, dtype=self.acoustic_precision)
         if self.bert_model is not None:
             self.bert_model = self.bert_model.to(device)
         if self.cnhuhbert_model is not None:
             self.cnhuhbert_model = self.cnhuhbert_model.to(device)
         if self.vocoder is not None:
-            self.vocoder = self.vocoder.to(device)
+            self.vocoder = self.vocoder.to(device=self.acoustic_device, dtype=self.acoustic_precision)
         if self.sr_model is not None:
             self.sr_model = self.sr_model.to(device)
 
@@ -855,6 +913,7 @@ class TTS:
         Args:
             ref_audio_path: str, the path of the reference audio.
         """
+        self._invalidate_v5_ref_cache()
         self._set_prompt_semantic(ref_audio_path)
         self._set_ref_spec(ref_audio_path)
         self._set_ref_audio_path(ref_audio_path)
@@ -863,6 +922,7 @@ class TTS:
         self.prompt_cache["ref_audio_path"] = ref_audio_path
 
     def _set_ref_spec(self, ref_audio_path):
+        self._invalidate_v5_ref_cache()
         spec_audio = self._get_ref_spec(ref_audio_path)
         if self.prompt_cache["refer_spec"] in [[], None]:
             self.prompt_cache["refer_spec"] = [spec_audio]
@@ -907,6 +967,7 @@ class TTS:
         return spec, audio
 
     def _set_prompt_semantic(self, ref_wav_path: str):
+        self._invalidate_v5_ref_cache()
         zero_wav = np.zeros(
             int(self.configs.sampling_rate * 0.3),
             dtype=np.float16 if self.configs.is_half else np.float32,
@@ -929,6 +990,7 @@ class TTS:
             hubert_feature = self.cnhuhbert_model.model(wav16k.unsqueeze(0))["last_hidden_state"].transpose(
                 1, 2
             )  # .float()
+            hubert_feature = hubert_feature.to(device=self.acoustic_device, dtype=self.acoustic_precision)
             codes = self.vits_model.extract_latent(hubert_feature)
 
             prompt_semantic = codes[0, 0].to(self.configs.device)
@@ -1316,6 +1378,7 @@ class TTS:
                 self.prompt_cache["phones"] = phones
                 self.prompt_cache["bert_features"] = bert_features
                 self.prompt_cache["norm_text"] = norm_text
+                self._invalidate_v5_ref_cache()
 
         ###### text preprocessing ########
         t1 = time.perf_counter()
@@ -1721,9 +1784,10 @@ class TTS:
     def empty_cache(self):
         try:
             gc.collect()  # 触发gc的垃圾回收。避免内存一直增长。
-            if "cuda" in str(self.configs.device):
+            devices = {str(self.configs.device), str(getattr(self, "acoustic_device", self.configs.device))}
+            if any("cuda" in d for d in devices):
                 torch.cuda.empty_cache()
-            elif str(self.configs.device) == "mps":
+            if any(d.startswith("mps") for d in devices):
                 torch.mps.empty_cache()
         except:
             pass
@@ -1787,12 +1851,67 @@ class TTS:
 
         return sr, audio
 
+    def _v5_ref_cache_key(self):
+        phones = self.prompt_cache.get("phones")
+        return (
+            self.prompt_cache.get("ref_audio_path"),
+            self.prompt_cache.get("prompt_text"),
+            tuple(phones) if phones is not None else None,
+            id(self.vits_model),
+            str(self.acoustic_device),
+            self.acoustic_precision,
+        )
+
+    def _get_v5_ref_features(self):
+        cache_key = self._v5_ref_cache_key()
+        cached = self.prompt_cache.get("v5_ref_features")
+        if cached is not None and cached.get("key") == cache_key:
+            return cached["value"]
+
+        prompt_semantic_tokens = (
+            self.prompt_cache["prompt_semantic"].unsqueeze(0).unsqueeze(0).to(self.acoustic_device)
+        )
+        prompt_phones = torch.LongTensor(self.prompt_cache["phones"]).unsqueeze(0).to(self.acoustic_device)
+        raw_entry = self.prompt_cache["refer_spec"][0]
+        if isinstance(raw_entry, tuple):
+            raw_entry = raw_entry[0]
+        refer_audio_spec = raw_entry.to(device=self.acoustic_device, dtype=self.acoustic_precision)
+
+        fea_ref, ge = self.vits_model.decode_encp(prompt_semantic_tokens, prompt_phones, refer_audio_spec)
+
+        # Compute reference resample + mel_fn_v4 on main device in FP32 to avoid
+        # MPS torch.stft fallbacks and FP16 spectrogram precision loss.
+        ref_audio: torch.Tensor = self.prompt_cache["raw_audio"]
+        ref_sr = self.prompt_cache["raw_sr"]
+        ref_audio = ref_audio.to(self.configs.device).float()
+        if ref_audio.shape[0] == 2:
+            ref_audio = ref_audio.mean(0).unsqueeze(0)
+        if ref_sr != 32000:
+            ref_audio = resample(ref_audio, ref_sr, 32000, self.configs.device)
+
+        mel2 = norm_spec(mel_fn_v4(ref_audio)).to(device=self.acoustic_device, dtype=self.acoustic_precision)
+        value = (fea_ref, ge, mel2, refer_audio_spec)
+        self.prompt_cache["v5_ref_features"] = {"key": cache_key, "value": value}
+        return value
+
     def using_vocoder_synthesis(
         self, semantic_tokens: torch.Tensor, phones: torch.Tensor, speed: float = 1.0,
         sample_steps: int = None, cfg_rate: float = None
     ):
         sample_steps = (4 if self.configs.version == "v5turbo" else 32) if sample_steps is None else int(sample_steps)
         cfg_rate = (1.30 if self.configs.version == "v5dev" else 0.0) if cfg_rate is None else float(cfg_rate)
+        if self.configs.version in V5_VERSIONS:
+            fea_ref, ge, mel2, refer_audio_spec = self._get_v5_ref_features()
+            semantic_tokens = semantic_tokens.to(self.acoustic_device)
+            phones = phones.to(self.acoustic_device)
+            fea_todo, _ = self.vits_model.decode_encp(semantic_tokens, phones, refer_audio_spec, ge, speed)
+            mel = synthesize_v5_mel(
+                self.vits_model, fea_ref, fea_todo, mel2, sample_steps, cfg_rate,
+            )
+            with torch.inference_mode():
+                wav = self.vocoder(denorm_spec(mel).to(self.acoustic_precision))[0, 0]
+            return wav.detach().to(device=self.configs.device, dtype=self.precision)
+
         prompt_semantic_tokens = self.prompt_cache["prompt_semantic"].unsqueeze(0).unsqueeze(0).to(self.configs.device)
         prompt_phones = torch.LongTensor(self.prompt_cache["phones"]).unsqueeze(0).to(self.configs.device)
         raw_entry = self.prompt_cache["refer_spec"][0]
@@ -1814,13 +1933,6 @@ class TTS:
 
         mel2 = mel_fn(ref_audio) if self.configs.version == "v3" else mel_fn_v4(ref_audio)
         mel2 = norm_spec(mel2)
-        if self.configs.version in V5_VERSIONS:
-            fea_todo, _ = self.vits_model.decode_encp(semantic_tokens, phones, refer_audio_spec, ge, speed)
-            mel = synthesize_v5_mel(
-                self.vits_model, fea_ref, fea_todo, mel2.to(self.precision), sample_steps, cfg_rate,
-            )
-            with torch.inference_mode():
-                return self.vocoder(denorm_spec(mel).to(self.precision))[0, 0]
         T_min = min(mel2.shape[2], fea_ref.shape[2])
         mel2 = mel2[:, :, :T_min]
         fea_ref = fea_ref[:, :, :T_min]
